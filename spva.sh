@@ -646,7 +646,8 @@ selfcheck_domain() {
     [ -n "$DOMAIN" ] && has curl || return 0
     info "自检 https://$DOMAIN ..."
     for i in 1 2 3; do
-        code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "https://$DOMAIN/" 2>/dev/null)"
+        # Sun-Panel v2 只对带 Accept: text/html 的浏览器请求返回首页，普通 curl 会 404 假警报
+        code="$(curl -s -o /dev/null -m 10 -H 'Accept: text/html' -w '%{http_code}' "https://$DOMAIN/" 2>/dev/null)"
         case "$code" in
             2??|3??) ok "域名可以访问（HTTP $code）"; return 0 ;;
         esac
