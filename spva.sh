@@ -1,22 +1,35 @@
 #!/usr/bin/env bash
-# Sun-Panel 管理脚本（Docker + Cloudflare 隧道），需要 root：bash sunpanel-vps.sh
+# Sun-Panel 管理脚本（Docker + Cloudflare 隧道），需要 root
+#   第 1 个站：bash sunpanel-vps.sh
+#   第 2 个站：菜单 11 切换，或 bash sunpanel-vps.sh 2   （支持 2-9）
 set -u
 
-IMAGE="${SUNPANEL_IMAGE:-hslr/sun-panel:latest}"
-CNAME="sun-panel"
-TUNNEL_NAME="sunpanel-cloudflared"
 TUNNEL_IMAGE="cloudflare/cloudflared:latest"
-NET="sunpanel-net"
-DATA_DIR="${SUNPANEL_DIR:-/opt/sun-panel}"
-STATE_FILE="$DATA_DIR/.sunpanel-vps.env"
-TOKEN_FILE="$DATA_DIR/.cf-tunnel.env"
 LEGACY_CRON="${SUNPANEL_CRON_FILE:-/etc/cron.d/sunpanel-renew}"
-ROLLBACK_TAG="sun-panel-rollback:prev"
 IPV6_SYSCTL="/etc/sysctl.d/99-sunpanel-ipv6.conf"
-IPV6_SUBNET="fd7a:5e6c:3b1d::/64"
 MIRROR="${SUNPANEL_MIRROR:-}"
 CPORT=3002
-DEFAULT_PORT=3002
+
+# 按编号切换要操作的导航站
+set_instance() {
+    INST="$1"; SUF=""; V6_ID=""
+    [ "$INST" = "1" ] || { SUF="-$INST"; V6_ID=":$INST"; }
+    CNAME="sun-panel$SUF"
+    TUNNEL_NAME="sunpanel-cloudflared$SUF"
+    NET="sunpanel-net$SUF"
+    DATA_DIR="${SUNPANEL_DIR:-/opt/sun-panel}$SUF"
+    STATE_FILE="$DATA_DIR/.sunpanel-vps.env"
+    TOKEN_FILE="$DATA_DIR/.cf-tunnel.env"
+    ROLLBACK_TAG="sun-panel-rollback:prev$SUF"
+    IPV6_SUBNET="fd7a:5e6c:3b1d${V6_ID}::/64"
+    DEFAULT_PORT=$((3001 + INST))
+    IMAGE="${SUNPANEL_IMAGE:-hslr/sun-panel:latest}"
+}
+
+case "${1:-1}" in
+    [1-9]) set_instance "${1:-1}" ;;
+    *) echo "用法: bash $0 [1-9]" >&2; exit 1 ;;
+esac
 
 if [ -t 1 ]; then G=$'\033[1;92m'; Y=$'\033[1;93m'; RD=$'\033[1;91m'; PU=$'\033[1;95m'; R=$'\033[0m'
 else G=""; Y=""; RD=""; PU=""; R=""; fi
@@ -42,7 +55,7 @@ ask_yn() {
 net_is_v6() { [ "$(docker network inspect "$NET" -f '{{.EnableIPv6}}' 2>/dev/null)" = "true" ]; }
 
 load_state() {
-    PORT="$DEFAULT_PORT"; BIND="0.0.0.0"; DOMAIN=""; FW_RULES=""; TUNNEL_HOST=0; NET_MODE=""; PANEL_IMAGE=""
+    PORT="$DEFAULT_PORT"; BIND="0.0.0.0"; DOMAIN=""; FW_RULES=""; TUNNEL_HOST=0; NET_MODE=""; PANEL_IMAGE=""; SITE_NAME=""
     # shellcheck disable=SC1090
     [ -f "$STATE_FILE" ] && . "$STATE_FILE"
     if [ -z "${SUNPANEL_IMAGE:-}" ] && [ -n "$PANEL_IMAGE" ]; then IMAGE="$PANEL_IMAGE"; fi
@@ -62,7 +75,29 @@ FW_RULES="$FW_RULES"
 TUNNEL_HOST="$TUNNEL_HOST"
 NET_MODE="$NET_MODE"
 PANEL_IMAGE="$IMAGE"
+SITE_NAME="$SITE_NAME"
 EOF
+}
+
+# 读取某个编号站点记录的字段（不改动当前变量）
+site_field() {
+    local suf=""
+    [ "$1" = "1" ] || suf="-$1"
+    sed -n "s/^$2=\"\(.*\)\"\$/\1/p" "${SUNPANEL_DIR:-/opt/sun-panel}$suf/.sunpanel-vps.env" 2>/dev/null
+}
+
+site_title() {
+    local n
+    n="$(site_field "$1" SITE_NAME)"
+    echo "第 $1 个站${n:+【$n】}"
+}
+
+# 备注会写进状态文件并被 source，去掉引号、反斜杠、$ 和反引号
+ask_name() {
+    local s
+    read -r -p "${G}给这个站写个备注，如 工作导航（回车${SITE_NAME:+保留“$SITE_NAME”}${SITE_NAME:-跳过}）: ${R}" s
+    s="${s//[\"\\\$\`]/}"
+    [ -z "$s" ] || SITE_NAME="$s"
 }
 
 need_root() {
@@ -315,7 +350,7 @@ backup_data() {
     BACKUP_FILE=""
     [ -d "$DATA_DIR" ] || return 0
     local -a files=()
-    local d out="$HOME/sun-panel-backup.tar.gz"
+    local d out="$HOME/sun-panel$SUF-backup.tar.gz"
     for d in conf database uploads; do [ -e "$DATA_DIR/$d" ] && files+=("$d"); done
     [ "${#files[@]}" -gt 0 ] || return 0
     if tar -czf "$out.tmp" -C "$DATA_DIR" "${files[@]}" && mv -f "$out.tmp" "$out"; then
@@ -361,6 +396,7 @@ do_install() {
         [ "$have" = "$NET_MODE" ] || docker network rm "$NET" >/dev/null 2>&1 || warn "旧的 docker 网络 $NET 删除失败，可能仍有容器在用"
     fi
 
+    ask_name
     ask_port
     ask_bind || die "监听方式无效"
 
@@ -465,6 +501,7 @@ legacy_cleanup() {
     local line what
     local -a cmd
     LEGACY_FOUND=0
+    [ "$INST" = "1" ] || return 0   # 旧版遗留只属于第 1 个站
     if container_exists sunpanel-caddy; then
         LEGACY_FOUND=1; drm sunpanel-caddy; ok "已删除旧版遗留的 Caddy 容器"
     fi
@@ -497,11 +534,12 @@ wipe_data_dir() {
 }
 
 do_uninstall() {
-    echo "------------- 卸载 Sun-Panel -------------"
+    echo "------------- 卸载$(site_title "$INST") -------------"
     need_root
     has docker || { warn "没有安装 Docker，无需卸载"; return 0; }
     load_state
     local mode a n backups
+    note "即将卸载：$(site_title "$INST")  域名: ${DOMAIN:-无}  数据目录: $DATA_DIR"
     echo "卸载方式："
     echo "  1) 保留数据：删容器/隧道/网络/防火墙规则，保留 $DATA_DIR，重装后账号数据还在"
     echo "  2) 彻底清除：在 1 的基础上，再删镜像、数据目录（账号/导航数据/上传的图标）和脚本生成的所有文件"
@@ -537,13 +575,13 @@ do_uninstall() {
         ok "镜像已清理（仍被其他容器使用的会保留）"
         wipe_data_dir
         ok "数据目录已清除"
-        backups="$(ls "$HOME"/sun-panel-backup*.tar.gz 2>/dev/null)"
+        backups="$(ls "$HOME"/sun-panel$SUF-backup*.tar.gz 2>/dev/null)"
         if [ -n "$backups" ]; then
             n="$(echo "$backups" | wc -l | tr -d ' ')"
             echo "$HOME 下还有 $n 个本脚本生成的备份："
             echo "$backups" | sed 's/^/    /'
             if ask_yn "同时删除这些备份? 删除后无法恢复 (y/N):" n; then
-                rm -f "$HOME"/sun-panel-backup*.tar.gz
+                rm -f "$HOME"/sun-panel$SUF-backup*.tar.gz
                 ok "备份已删除"
             else
                 echo "备份已保留"
@@ -783,6 +821,38 @@ do_tunnel() {
     esac
 }
 
+do_switch() {
+    local i n mark d
+    echo "------------- 切换导航站 -------------"
+    for i in 1 2 3 4 5 6 7 8 9; do
+        n="sun-panel"; [ "$i" = "1" ] || n="sun-panel-$i"
+        if has docker && container_exists "$n"; then
+            mark="$(docker inspect -f '{{.State.Status}}' "$n" 2>/dev/null)"
+        elif [ -n "$(site_field "$i" PORT)" ]; then
+            mark="未安装，保留了数据"
+        else
+            continue
+        fi
+        d="$(site_field "$i" DOMAIN)"
+        echo "    $i) $(site_title "$i")  ${d:-无域名}  （$mark）"
+    done
+    read -r -p "${G}输入要操作的编号 1-9，没装过的编号即新站（回车取消）: ${R}" i
+    case "$i" in
+        '') echo "已取消" ;;
+        [1-9]) set_instance "$i"; ok "已切换到$(site_title "$INST")" ;;
+        *) warn "无效选择" ;;
+    esac
+}
+
+do_rename() {
+    need_root
+    load_state
+    [ -f "$STATE_FILE" ] || { warn "这个编号还没有安装"; return 0; }
+    ask_name
+    save_state
+    ok "当前：$(site_title "$INST")"
+}
+
 do_logs() {
     has docker || { warn "没有安装 Docker"; return 0; }
     local t
@@ -914,6 +984,7 @@ while true; do
     echo
     menu "=========================================="
     menu "  VPS - Sun-Panel 管理脚本（Docker + CF 隧道）"
+    menu "  当前操作：$(site_title "$INST")（容器 $CNAME，数据 $DATA_DIR）"
     menu "=========================================="
     menu "  1) 安装脚本"
     menu "  2) 更新到指定版本"
@@ -925,8 +996,10 @@ while true; do
     menu "  8) CF隧道管理"
     menu "  9) 网络模式切换"
     menu " 10) 查看日志"
+    menu " 11) 切换 / 新增导航站"
+    menu " 12) 修改站点备注"
     menu_purple "  0) 退出"
-    read -r -p "${G}请选择 [0-10]: ${R}" choice
+    read -r -p "${G}请选择 [0-12]: ${R}" choice || exit 0
     case "$choice" in
         1) ( do_install ) ;;
         2) ( do_version_update ) ;;
@@ -938,6 +1011,8 @@ while true; do
         8) ( do_tunnel ) ;;
         9) ( do_net_mode ) ;;
         10) ( do_logs ) ;;
+        11) do_switch ;;
+        12) ( do_rename ) ;;
         0) echo "Bye."; exit 0 ;;
         *) warn "无效选项" ;;
     esac
